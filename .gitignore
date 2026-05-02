@@ -26,3 +26,4 @@ dhat-heap.json
 **/*.deb
 **/*.rpm
 /__pycache__/
+.worktrees/

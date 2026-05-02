@@ -129,6 +129,19 @@ pub struct Recipient {
         "gender": "male",
     }))]
     pub substitutions: HashMap<String, Value>,
+
+    /// Optional per-recipient JSON metadata. The entire object is serialized
+    /// as compact JSON (keys sorted) and inserted as the value of a single
+    /// `X-Metadata` SMTP header on the generated message. Inserted AFTER the
+    /// `http_message_generated` Lua callback runs, so the callback cannot
+    /// mutate it. If `content.headers["X-Metadata"]` is also set, the
+    /// metadata value replaces that header.
+    #[serde(default)]
+    #[schema(additional_properties, example=json!({
+        "x-gw-id": 123,
+        "x-sb-name": "prod"
+    }))]
+    pub metadata: BTreeMap<String, Value>,
 }
 
 #[derive(Serialize, Deserialize, Debug, ToSchema)]
@@ -1447,6 +1460,7 @@ This is a test message to {{ name }}, with some 👻🍉💩 emoji!
                 email: "user@example.com".to_string(),
                 name: Some("James Smythe".to_string()),
                 substitutions: HashMap::new(),
+                metadata: Default::default(),
             }],
             substitutions: HashMap::new(),
             content: Content::Rfc822(input.to_string()),
@@ -1496,6 +1510,7 @@ This is a test message to {{ name }}, with some 👻🍉💩 emoji!
                 email: "user@example.com".to_string(),
                 name: Some("James Smythe".to_string()),
                 substitutions: HashMap::new(),
+                metadata: Default::default(),
             }],
             substitutions: HashMap::new(),
             content: Content::Rfc822(input.to_string()),
@@ -1539,6 +1554,7 @@ This is a test message to James Smythe, with some =F0=9F=91=BB=F0=9F=8D=89=\r
                 email: "user@example.com".to_string(),
                 name: Some("James Smythe".to_string()),
                 substitutions: HashMap::new(),
+                metadata: Default::default(),
             }],
             substitutions: HashMap::new(),
             content: Content::Builder {
@@ -1624,6 +1640,7 @@ Some(
                 email: "user@example.com".to_string(),
                 name: Some("James Smythe".to_string()),
                 substitutions: HashMap::new(),
+                metadata: Default::default(),
             }],
             substitutions: HashMap::new(),
             content: Content::Builder {
@@ -1719,6 +1736,7 @@ Ok(
                 email: "user@example.com".to_string(),
                 name: Some("James Smythe".to_string()),
                 substitutions: HashMap::new(),
+                metadata: Default::default(),
             }],
             substitutions: HashMap::new(),
             content: Content::Builder {
@@ -1818,6 +1836,7 @@ Some(
                 email: "user@example.com".to_string(),
                 name: Some("James Smythe".to_string()),
                 substitutions: HashMap::new(),
+                metadata: Default::default(),
             }],
             substitutions: HashMap::new(),
             content: Content::Builder {
@@ -1889,6 +1908,7 @@ Some(
                 email: "user@example.com".to_string(),
                 name: Some("James Smythe".to_string()),
                 substitutions: HashMap::new(),
+                metadata: Default::default(),
             }],
             substitutions: HashMap::new(),
             content: Content::Builder {
@@ -1960,6 +1980,7 @@ Some(
                     email: "user@example.com".to_string(),
                     name: Some("James Smythe".to_string()),
                     substitutions: HashMap::new(),
+                    metadata: Default::default(),
                 },
                 Recipient {
                     email: "second@example.com".to_string(),
@@ -1970,6 +1991,7 @@ Some(
                     )]
                     .into_iter()
                     .collect(),
+                    metadata: Default::default(),
                 },
             ],
             substitutions: HashMap::new(),
@@ -2072,6 +2094,7 @@ Some(
                 email: "user@example.com".to_string(),
                 name: Some("James Smythe".to_string()),
                 substitutions: HashMap::new(),
+                metadata: Default::default(),
             }],
             substitutions: HashMap::new(),
             content: Content::Builder {
@@ -2149,6 +2172,7 @@ Some(
                 email: "user@example.com".to_string(),
                 name: Some("James Smythe".to_string()),
                 substitutions: HashMap::new(),
+                metadata: Default::default(),
             }],
             substitutions: HashMap::new(),
             content: Content::Builder {
@@ -2253,5 +2277,34 @@ Some(
 )
 "#
         );
+    }
+
+    #[tokio::test]
+    async fn test_recipient_metadata_deserializes() {
+        let body = r#"{
+            "envelope_sender": "noreply@example.com",
+            "content": "Subject: x\n\nbody",
+            "recipients": [{
+                "email": "user@example.com",
+                "metadata": {"x-gw-id": 123, "x-sb-name": "prod"}
+            }]
+        }"#;
+        let req: InjectV1Request = serde_json::from_str(body).unwrap();
+        let recip = &req.recipients[0];
+        assert_eq!(recip.metadata.len(), 2);
+        assert_eq!(recip.metadata.get("x-gw-id").unwrap(), &serde_json::json!(123));
+        assert_eq!(recip.metadata.get("x-sb-name").unwrap(), &serde_json::json!("prod"));
+    }
+
+    #[tokio::test]
+    async fn test_recipient_metadata_default_empty() {
+        // Confirm #[serde(default)] semantics: missing key deserializes to empty map.
+        let body = r#"{
+            "envelope_sender": "noreply@example.com",
+            "content": "Subject: x\n\nbody",
+            "recipients": [{"email": "user@example.com"}]
+        }"#;
+        let req: InjectV1Request = serde_json::from_str(body).unwrap();
+        assert!(req.recipients[0].metadata.is_empty());
     }
 }

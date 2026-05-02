@@ -861,6 +861,11 @@ async fn process_recipient<'a>(
         )
         .await?;
 
+    // Apply per-recipient metadata as the X-Metadata header AFTER the Lua
+    // callback so policy cannot mutate it, and BEFORE queue insert so the
+    // header is part of the spooled message.
+    apply_metadata(&message, &recip.metadata).await?;
+
     // spool and insert to queue
     let queue_name = message.get_queue_name().await?;
 
@@ -2498,6 +2503,91 @@ Some(
     fn test_escape_non_ascii_as_unicode_supplementary() {
         // 😀 is U+1F600, encodes to surrogate pair D83D DE00
         assert_eq!(escape_non_ascii_as_unicode("\u{1F600}"), "\\ud83d\\ude00");
+    }
+
+    #[tokio::test]
+    async fn test_metadata_overrides_static_x_metadata_header() {
+        // Build a request that has BOTH content.headers["X-Metadata"] and
+        // recipient.metadata — the latter must win.
+        let mut request = InjectV1Request {
+            envelope_sender: "noreply@example.com".to_string(),
+            recipients: vec![Recipient {
+                email: "user@example.com".to_string(),
+                name: Some("U".to_string()),
+                substitutions: HashMap::new(),
+                metadata: {
+                    let mut m = BTreeMap::new();
+                    m.insert("k".to_string(), serde_json::json!("from-metadata"));
+                    m
+                },
+            }],
+            substitutions: HashMap::new(),
+            content: Content::Builder {
+                text_body: Some("hi".to_string()),
+                html_body: None,
+                amp_html_body: None,
+                attachments: vec![],
+                subject: Some("s".to_string()),
+                from: Some(FromHeader { email: "me@example.com".to_string(), name: None }),
+                reply_to: None,
+                headers: {
+                    let mut m = std::collections::BTreeMap::new();
+                    m.insert("X-Metadata".to_string(), "static-from-headers".to_string());
+                    m
+                },
+            },
+            deferred_spool: true,
+            deferred_generation: false,
+            trace_headers: Default::default(),
+            template_dialect: Default::default(),
+        };
+
+        request.normalize().unwrap();
+        let compiled = request.compile().unwrap();
+        let rendered = compiled
+            .expand_for_recip(
+                &request.recipients[0],
+                &request.substitutions,
+                &request.content,
+            )
+            .unwrap();
+        assert!(rendered.contains("static-from-headers"));
+
+        use rfc5321::parser::EnvelopeAddress;
+        use spool::SpoolId;
+        let id = SpoolId::new();
+        let sender = EnvelopeAddress::parse("noreply@example.com").unwrap();
+        let recip_addr = EnvelopeAddress::parse("user@example.com").unwrap();
+        let normalized = mailparsing::normalize_crlf(rendered.as_bytes());
+        let msg = message::Message::new_dirty(
+            id,
+            sender,
+            vec![recip_addr],
+            serde_json::json!({}),
+            std::sync::Arc::new(normalized.into_boxed_slice()),
+        )
+        .unwrap();
+
+        apply_metadata(&msg, &request.recipients[0].metadata)
+            .await
+            .unwrap();
+
+        let data = msg.data().await.unwrap();
+        let bytes: &[u8] = data.as_ref().as_ref();
+        let text = std::str::from_utf8(bytes).unwrap();
+        assert!(
+            !text.contains("static-from-headers"),
+            "static value should have been replaced:\n{text}"
+        );
+        assert!(
+            text.contains(r#"X-Metadata: {"k":"from-metadata"}"#),
+            "metadata JSON missing or wrong:\n{text}"
+        );
+        assert_eq!(
+            text.matches("X-Metadata:").count(),
+            1,
+            "expected exactly one X-Metadata header:\n{text}"
+        );
     }
 
     // Test helper. Builds a minimal in-memory Message that does not touch the spool.

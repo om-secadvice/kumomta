@@ -6,7 +6,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "2026.04.01-becf6f64"
+    "version": "2026.05.03-8d77f17e"
   },
   "paths": {
     "/api/admin/bounce/v1": {
@@ -1505,6 +1505,15 @@
             "format": "email",
             "description": "The email address of the recipient",
             "example": "john.smith@mailbox-example.com"
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Optional per-recipient JSON metadata. The entire object is serialized\nas compact JSON (keys sorted) and inserted as the value of a single\n`X-Metadata` SMTP header on the generated message. Inserted AFTER the\n`http_message_generated` Lua callback runs, so the callback cannot\nmutate it. If `content.headers[\"X-Metadata\"]` is also set, the\nmetadata value replaces that header.",
+            "additionalProperties": true,
+            "example": {
+              "x-gw-id": 123,
+              "x-sb-name": "prod"
+            }
           },
           "name": {
             "type": [

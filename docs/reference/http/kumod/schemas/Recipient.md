@@ -14,6 +14,13 @@ This is an object value, with the following properties:
 
   * `email` - required `string` (`email`). The email address of the recipient
 
+  * `metadata` - optional `object`. Optional per-recipient JSON metadata. The entire object is serialized
+    as compact JSON (keys sorted) and inserted as the value of a single
+    `X-Metadata` SMTP header on the generated message. Inserted AFTER the
+    `http_message_generated` Lua callback runs, so the callback cannot
+    mutate it. If `content.headers["X-Metadata"]` is also set, the
+    metadata value replaces that header.
+
   * `name` - optional nullable `string`. The optional displayable name of the recipient.
     This field will be set as the `name` field when
     processing template expansion.
@@ -34,6 +41,10 @@ This is an object value, with the following properties:
 ```json
 {
   "email": "john.smith@mailbox-example.com",
+  "metadata": {
+    "x-gw-id": 123,
+    "x-sb-name": "prod"
+  },
   "name": "John Smith",
   "substitutions": {
     "age": 42,

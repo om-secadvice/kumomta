@@ -306,6 +306,10 @@ This is an object value, with the following properties:
   "recipients": [
     {
       "email": "john.smith@mailbox-example.com",
+      "metadata": {
+        "x-gw-id": 123,
+        "x-sb-name": "prod"
+      },
       "name": "John Smith",
       "substitutions": {
         "age": 42,

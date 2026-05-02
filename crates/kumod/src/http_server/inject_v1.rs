@@ -1062,6 +1062,28 @@ async fn build_from_v1_injection_request(
     Ok(result)
 }
 
+/// Re-escape any non-ASCII characters in a JSON string as `\uXXXX` escapes
+/// (with surrogate pairs for supplementary-plane characters), producing
+/// valid ASCII-only JSON. We need this because `serde_json::to_string` emits
+/// raw UTF-8 by default, and `mailparsing::Header::new_unstructured` would
+/// MIME-encode any non-ASCII bytes — including the JSON envelope itself —
+/// instead of folding them as a header value.
+fn escape_non_ascii_as_unicode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut buf = [0u16; 2];
+    for c in input.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            use std::fmt::Write as _;
+            for unit in c.encode_utf16(&mut buf) {
+                write!(out, "\\u{:04x}", unit).expect("write to String never fails");
+            }
+        }
+    }
+    out
+}
+
 const METADATA_HEADER_NAME: &str = "X-Metadata";
 
 async fn apply_metadata(
@@ -1072,18 +1094,24 @@ async fn apply_metadata(
         return Ok(());
     }
 
-    // serde_json::to_string outputs ASCII-only single-line JSON (Unicode is
-    // escaped as \uXXXX) and BTreeMap iteration order is sorted by key, so
-    // the result is byte-deterministic and contains no CRLF.
+    // Produce ASCII-only single-line JSON. serde_json::to_string emits raw
+    // UTF-8 for non-ASCII, but mailparsing::Header::new_unstructured would
+    // then MIME-encode the entire value (including the JSON envelope) as
+    // quoted-printable, breaking the "header value is parseable JSON"
+    // contract. Re-escape any non-ASCII as \uXXXX to keep the output
+    // ASCII-only and unambiguously parseable. CRLF cannot appear in the
+    // output: serde_json escapes control characters in string values, and
+    // structural JSON tokens are ASCII.
     let serialized = serde_json::to_string(metadata)
         .context("serializing recipient metadata to JSON")?;
+    let serialized = escape_non_ascii_as_unicode(&serialized);
 
     // Metadata wins on collision: strip any pre-existing X-Metadata first.
     message.remove_all_named_headers(METADATA_HEADER_NAME).await?;
 
     // Build the header through mailparsing so kumo_wrap::wrap_bytes folds long
-    // values per RFC 5322 (\r\n\t continuation). Output is ASCII-only, so no
-    // MIME encoding kicks in.
+    // values per RFC 5322 (\r\n\t continuation). The serialized value is
+    // ASCII-only so no MIME encoding kicks in.
     let header =
         mailparsing::Header::new_unstructured(METADATA_HEADER_NAME, serialized.as_str());
     let mut buf = Vec::new();
@@ -2400,6 +2428,76 @@ Some(
             1,
             "expected exactly one X-Metadata header in:\n{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_apply_metadata_escapes_non_ascii_to_unicode_escapes() {
+        // Non-ASCII metadata values must be ASCII-escaped so that the
+        // resulting X-Metadata header value is parseable JSON without any
+        // MIME quoted-printable wrapping.
+        let msg = build_test_message_for_metadata_tests();
+        let mut metadata = BTreeMap::new();
+        metadata.insert("name".to_string(), serde_json::json!("André"));
+        apply_metadata(&msg, &metadata).await.unwrap();
+
+        let data = msg.data().await.unwrap();
+        let bytes: &[u8] = data.as_ref().as_ref();
+        let text = std::str::from_utf8(bytes).unwrap();
+
+        // The 'é' (U+00E9) must appear as é, not as raw UTF-8 (0xC3 0xA9)
+        // and not as MIME-encoded =?UTF-8?q?...?=
+        assert!(
+            text.contains("{\"name\":\"Andr\\u00e9\"}"),
+            "expected ASCII-escaped JSON in X-Metadata, got:\n{text}"
+        );
+        assert!(
+            !text.contains("=?UTF-8?"),
+            "X-Metadata should not be MIME-encoded, got:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_metadata_escapes_supplementary_plane_with_surrogate_pair() {
+        // Characters above U+FFFF (e.g., emoji) must be encoded as a UTF-16
+        // surrogate pair: two \uXXXX escapes.
+        let msg = build_test_message_for_metadata_tests();
+        let mut metadata = BTreeMap::new();
+        // U+1F600 (😀) → UTF-16 surrogate pair: 0xD83D 0xDE00
+        metadata.insert("emoji".to_string(), serde_json::json!("\u{1F600}"));
+        apply_metadata(&msg, &metadata).await.unwrap();
+
+        let data = msg.data().await.unwrap();
+        let bytes: &[u8] = data.as_ref().as_ref();
+        let text = std::str::from_utf8(bytes).unwrap();
+
+        assert!(
+            text.contains("{\"emoji\":\"\\ud83d\\ude00\"}"),
+            "expected surrogate-pair-escaped emoji in X-Metadata, got:\n{text}"
+        );
+        assert!(
+            !text.contains("=?UTF-8?"),
+            "X-Metadata should not be MIME-encoded, got:\n{text}"
+        );
+    }
+
+    #[test]
+    fn test_escape_non_ascii_as_unicode_ascii_passthrough() {
+        assert_eq!(
+            escape_non_ascii_as_unicode(r#"{"x-gw-id":123,"x-sb-name":"prod"}"#),
+            r#"{"x-gw-id":123,"x-sb-name":"prod"}"#
+        );
+    }
+
+    #[test]
+    fn test_escape_non_ascii_as_unicode_bmp() {
+        // 'é' is U+00E9 (BMP, single code unit) — input has raw UTF-8, output must be \uXXXX
+        assert_eq!(escape_non_ascii_as_unicode("\"André\""), "\"Andr\\u00e9\"");
+    }
+
+    #[test]
+    fn test_escape_non_ascii_as_unicode_supplementary() {
+        // 😀 is U+1F600, encodes to surrogate pair D83D DE00
+        assert_eq!(escape_non_ascii_as_unicode("\u{1F600}"), "\\ud83d\\ude00");
     }
 
     // Test helper. Builds a minimal in-memory Message that does not touch the spool.

@@ -1062,6 +1062,41 @@ async fn build_from_v1_injection_request(
     Ok(result)
 }
 
+const METADATA_HEADER_NAME: &str = "X-Metadata";
+
+async fn apply_metadata(
+    message: &Message,
+    metadata: &BTreeMap<String, Value>,
+) -> anyhow::Result<()> {
+    if metadata.is_empty() {
+        return Ok(());
+    }
+
+    // serde_json::to_string outputs ASCII-only single-line JSON (Unicode is
+    // escaped as \uXXXX) and BTreeMap iteration order is sorted by key, so
+    // the result is byte-deterministic and contains no CRLF.
+    let serialized = serde_json::to_string(metadata)
+        .context("serializing recipient metadata to JSON")?;
+
+    // Metadata wins on collision: strip any pre-existing X-Metadata first.
+    message.remove_all_named_headers(METADATA_HEADER_NAME).await?;
+
+    // Build the header through mailparsing so kumo_wrap::wrap_bytes folds long
+    // values per RFC 5322 (\r\n\t continuation). Output is ASCII-only, so no
+    // MIME encoding kicks in.
+    let header =
+        mailparsing::Header::new_unstructured(METADATA_HEADER_NAME, serialized.as_str());
+    let mut buf = Vec::new();
+    header
+        .write_header(&mut buf)
+        .context("writing X-Metadata header")?;
+
+    // write_header outputs "Name: Value\r\n" already; pass it as a raw
+    // pre-built header line by setting name=None.
+    message.prepend_header(None, &buf).await?;
+    Ok(())
+}
+
 pub fn make_generate_queue_config() -> anyhow::Result<QueueConfig> {
     Ok(QueueConfig {
         protocol: DeliveryProto::HttpInjectionGenerator,
@@ -2306,5 +2341,82 @@ Some(
         }"#;
         let req: InjectV1Request = serde_json::from_str(body).unwrap();
         assert!(req.recipients[0].metadata.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_apply_metadata_empty_is_noop() {
+        let msg = build_test_message_for_metadata_tests();
+        let metadata = BTreeMap::new();
+        apply_metadata(&msg, &metadata).await.unwrap();
+        let data = msg.data().await.unwrap();
+        let bytes: &[u8] = data.as_ref().as_ref();
+        let text = std::str::from_utf8(bytes).unwrap();
+        assert!(
+            !text.contains("X-Metadata"),
+            "unexpected X-Metadata header in:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_metadata_writes_x_metadata_header() {
+        let msg = build_test_message_for_metadata_tests();
+        let mut metadata = BTreeMap::new();
+        metadata.insert("x-gw-id".to_string(), serde_json::json!(123));
+        metadata.insert("x-sb-name".to_string(), serde_json::json!("prod"));
+        apply_metadata(&msg, &metadata).await.unwrap();
+
+        let data = msg.data().await.unwrap();
+        let bytes: &[u8] = data.as_ref().as_ref();
+        let text = std::str::from_utf8(bytes).unwrap();
+        // BTreeMap iterates in key order, so output is deterministic.
+        assert!(
+            text.contains(r#"X-Metadata: {"x-gw-id":123,"x-sb-name":"prod"}"#),
+            "missing or wrong X-Metadata header in:\n{text}"
+        );
+        assert_eq!(
+            text.matches("X-Metadata:").count(),
+            1,
+            "expected exactly one X-Metadata header in:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_metadata_replaces_existing_x_metadata() {
+        let msg = build_test_message_for_metadata_tests();
+        msg.prepend_header(Some("X-Metadata"), b"old-value")
+            .await
+            .unwrap();
+        let mut metadata = BTreeMap::new();
+        metadata.insert("k".to_string(), serde_json::json!("new"));
+        apply_metadata(&msg, &metadata).await.unwrap();
+
+        let data = msg.data().await.unwrap();
+        let bytes: &[u8] = data.as_ref().as_ref();
+        let text = std::str::from_utf8(bytes).unwrap();
+        assert!(!text.contains("old-value"), "old value still present:\n{text}");
+        assert!(text.contains(r#"X-Metadata: {"k":"new"}"#), "new value missing:\n{text}");
+        assert_eq!(
+            text.matches("X-Metadata:").count(),
+            1,
+            "expected exactly one X-Metadata header in:\n{text}"
+        );
+    }
+
+    // Test helper. Builds a minimal in-memory Message that does not touch the spool.
+    fn build_test_message_for_metadata_tests() -> message::Message {
+        use rfc5321::parser::EnvelopeAddress;
+        use spool::SpoolId;
+        let id = SpoolId::new();
+        let sender = EnvelopeAddress::parse("sender@example.com").unwrap();
+        let recip = EnvelopeAddress::parse("rcpt@example.com").unwrap();
+        let body = b"Subject: hello\r\n\r\nbody\r\n";
+        message::Message::new_dirty(
+            id,
+            sender,
+            vec![recip],
+            serde_json::json!({}),
+            std::sync::Arc::new(body.to_vec().into_boxed_slice()),
+        )
+        .unwrap()
     }
 }

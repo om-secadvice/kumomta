@@ -1,7 +1,54 @@
 use crate::kumod::DaemonWithMaildir;
 use anyhow::Context;
 use bstr::ByteSlice;
+use data_encoding::BASE64;
 use std::time::Duration;
+
+/// Decode every X-KumoRef header in a raw maildir message. A relayed message
+/// can carry multiple X-KumoRef headers (one per kumod hop), so callers
+/// should search the full list for the attributes they expect.
+fn decode_all_x_kumoref(raw: &[u8]) -> anyhow::Result<Vec<serde_json::Value>> {
+    let text = std::str::from_utf8(raw).context("message bytes are not utf-8")?;
+    // Stop at the first blank line — that's the body boundary; X-KumoRef in
+    // the body would be a quoted/forwarded message, not a real header.
+    let header_block = text
+        .split_once("\r\n\r\n")
+        .map(|(h, _)| h)
+        .or_else(|| text.split_once("\n\n").map(|(h, _)| h))
+        .unwrap_or(text);
+
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    let flush = |buf: &mut Option<String>, out: &mut Vec<serde_json::Value>| -> anyhow::Result<()> {
+        if let Some(value) = buf.take() {
+            let bytes = BASE64
+                .decode(value.as_bytes())
+                .with_context(|| format!("base64 decode of X-KumoRef value {value:?}"))?;
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&bytes).context("X-KumoRef payload is not JSON")?;
+            out.push(parsed);
+        }
+        Ok(())
+    };
+
+    for line in header_block.split("\r\n").flat_map(|s| s.split('\n')) {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(c) = current.as_mut() {
+                c.push_str(line.trim_start());
+            }
+            continue;
+        }
+        // Non-continuation line: flush any in-progress X-KumoRef and decide
+        // whether this line starts a new one.
+        flush(&mut current, &mut out)?;
+        if let Some(rest) = line.strip_prefix("X-KumoRef:") {
+            current = Some(rest.trim_start().to_string());
+        }
+    }
+    flush(&mut current, &mut out)?;
+    anyhow::ensure!(!out.is_empty(), "no X-KumoRef header found in:\n{text}");
+    Ok(out)
+}
 
 /// Verify that recipient.metadata produces a single X-Metadata header on the
 /// generated message, with per-recipient values, and that metadata wins over
@@ -92,6 +139,22 @@ async fn http_inject_metadata() -> anyhow::Result<()> {
                 .filter(|w| *w == b"X-Metadata:")
                 .count();
             assert_eq!(count, 1, "expected exactly one X-Metadata header for alice");
+
+            // The inject path's apply_supplemental should embed the entire
+            // metadata object under the "metadata" key so downstream bounce
+            // handling (and any later hook inspecting the trace header) can
+            // recover it without a separate state lookup. Multiple X-KumoRef
+            // headers may exist (each kumod hop prepends one), so search
+            // every header for the source-side payload.
+            let kumorefs = decode_all_x_kumoref(&raw).expect("alice X-KumoRef decode");
+            let expected = serde_json::json!({"x-gw-id": 123, "x-sb-name": "prod"});
+            let has_metadata = kumorefs
+                .iter()
+                .any(|v| v.get("metadata") == Some(&expected));
+            assert!(
+                has_metadata,
+                "alice X-KumoRef hops did not include expected metadata; saw {kumorefs:?}"
+            );
         } else if to_str.contains("bob") {
             found_bob = true;
             // Bob has no metadata, so the static header from content.headers
@@ -101,6 +164,17 @@ async fn http_inject_metadata() -> anyhow::Result<()> {
                 "bob X-Metadata should keep the static value:\n{}",
                 String::from_utf8_lossy(&raw)
             );
+
+            // Bob has no metadata, so NONE of the X-KumoRef hops should
+            // contain a metadata attribute — we don't want a stray
+            // "metadata: null" leaking in.
+            let kumorefs = decode_all_x_kumoref(&raw).expect("bob X-KumoRef decode");
+            for v in &kumorefs {
+                assert!(
+                    v.get("metadata").is_none(),
+                    "bob X-KumoRef hop contained metadata attribute: {v}"
+                );
+            }
         } else {
             panic!("unexpected recipient: {to_str}");
         }

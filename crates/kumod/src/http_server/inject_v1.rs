@@ -870,7 +870,25 @@ async fn process_recipient<'a>(
     let queue_name = message.get_queue_name().await?;
 
     if queue_name != "null" {
-        request.trace_headers.apply_supplemental(&message).await?;
+        // When the recipient supplied metadata, ensure trace_headers picks up
+        // the "metadata" meta key so X-KumoRef gains a metadata attribute with
+        // the full object. Cloning per-recipient avoids mutating the shared
+        // request and avoids inserting "metadata: null" for recipients without
+        // metadata.
+        let trace_headers = if !recip.metadata.is_empty()
+            && !request
+                .trace_headers
+                .include_meta_names
+                .iter()
+                .any(|n| n == METADATA_META_KEY)
+        {
+            let mut th = request.trace_headers.0.clone();
+            th.include_meta_names.push(METADATA_META_KEY.to_string());
+            std::borrow::Cow::Owned(th)
+        } else {
+            std::borrow::Cow::Borrowed(&request.trace_headers.0)
+        };
+        trace_headers.apply_supplemental(&message).await?;
 
         if !request.deferred_spool {
             message.save(None).await?;
@@ -1090,6 +1108,7 @@ fn escape_non_ascii_as_unicode(input: &str) -> String {
 }
 
 const METADATA_HEADER_NAME: &str = "X-Metadata";
+const METADATA_META_KEY: &str = "metadata";
 
 async fn apply_metadata(
     message: &Message,
@@ -1127,6 +1146,19 @@ async fn apply_metadata(
     // write_header outputs "Name: Value\r\n" already; pass it as a raw
     // pre-built header line by setting name=None.
     message.prepend_header(None, &buf).await?;
+
+    // Also expose the entire metadata object as a single message meta value
+    // named "metadata". This makes it readable from any later Lua callback as
+    // a table, lets logs/webhooks include it via standard meta inclusion, and
+    // lets trace_headers.apply_supplemental embed it under the same key in
+    // X-KumoRef.
+    let meta_value: serde_json::Value = metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect::<serde_json::Map<String, Value>>()
+        .into();
+    message.set_meta(METADATA_META_KEY, meta_value).await?;
+
     Ok(())
 }
 
@@ -2387,6 +2419,37 @@ Some(
         assert!(
             !text.contains("X-Metadata"),
             "unexpected X-Metadata header in:\n{text}"
+        );
+        // Must NOT set the meta key when there is no metadata; a stray
+        // null would propagate into X-KumoRef and into logs.
+        assert_eq!(
+            msg.get_meta(METADATA_META_KEY).await.unwrap(),
+            serde_json::Value::Null,
+            "metadata meta key should be absent when input is empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_metadata_sets_metadata_meta_value() {
+        let msg = build_test_message_for_metadata_tests();
+        let mut metadata = BTreeMap::new();
+        metadata.insert("x-gw-id".to_string(), serde_json::json!(123));
+        metadata.insert("x-sb-name".to_string(), serde_json::json!("prod"));
+        metadata.insert(
+            "nested".to_string(),
+            serde_json::json!({"k": "v", "arr": [1, 2]}),
+        );
+        apply_metadata(&msg, &metadata).await.unwrap();
+
+        let stored = msg.get_meta(METADATA_META_KEY).await.unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({
+                "x-gw-id": 123,
+                "x-sb-name": "prod",
+                "nested": {"k": "v", "arr": [1, 2]}
+            }),
+            "msg meta 'metadata' should mirror the recipient metadata object"
         );
     }
 

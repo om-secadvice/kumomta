@@ -3358,6 +3358,7 @@ dependencies = [
  "axum-server",
  "bstr",
  "chrono",
+ "data-encoding",
  "dns-resolver",
  "flate2",
  "futures",
